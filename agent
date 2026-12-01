@@ -8,14 +8,15 @@ Usage: agent {claude|codex|gemini|bash} [options] [-- agent-args...]
 Options:
   --image base|dev        Image flavor (default: dev; backend aliases dev)
   --project DIR           Mount a project (repeatable); first is working directory
-  --git ro|rw             Git metadata access (default: ro)
+  --git ro|rw             Git metadata access at checkout roots (default: ro)
   --memory SIZE           Container memory limit, e.g. 3g or 10g (default: 6g)
-  --yes                   Accept Git and security preflight warnings
+  --yes                   Accepted for compatibility; warnings require confirmation
   -h, --help              Show this help
 
 Without --project, the current directory is used. All projects are mounted
 under /workspace/NAME, using the project directory basename.
 The first project is the container working directory.
+When preflight finds risks, type confirm to approve the listed mounts.
 The container is removed on exit; agent homes and Maven cache are retained.
 HELP
 }
@@ -43,7 +44,6 @@ esac
 flavor=dev
 git_access=ro
 memory_limit=6g
-assume_yes=false
 projects=()
 while (($# > 0)); do
   case "$1" in
@@ -84,7 +84,6 @@ while (($# > 0)); do
     shift 2
     ;;
   --yes)
-    assume_yes=true
     shift
     ;;
   -h | --help)
@@ -129,14 +128,133 @@ command -v podman >/dev/null || {
 }
 
 warnings=()
+credential_matches=()
 warn() {
   warnings+=("$1")
 }
 
-# Check names and mount boundaries only; never open or print credential contents.
-# Ignore common test fixtures, samples, generated dependencies and Git internals.
+fail() {
+  printf 'Preflight: %s\n' "$1" >&2
+  exit 1
+}
+
+# Keep host Git probes independent of inherited repository and config overrides.
+host_git() (
+  local variable
+  for variable in ${!GIT_@}; do
+    unset "$variable"
+  done
+  git "$@"
+)
+
+github_repo_is_public() {
+  local repo=$1 response visibility
+
+  # GitHub advertises refs to anonymous clients for public repositories.
+  # Disable curl configuration so the request uses the canonical URL without credentials.
+  if response=$(curl --disable --silent --max-time 5 --output /dev/null \
+    --header 'Git-Protocol: version=2' --write-out '%{http_code} %{content_type}' \
+    "https://github.com/$repo.git/info/refs?service=git-upload-pack" 2>/dev/null) &&
+    [[ "$response" == '200 application/x-git-upload-pack-advertisement' ]]; then
+    return 0
+  fi
+
+  command -v gh >/dev/null || return 1
+  visibility=$(cd / && GH_PROMPT_DISABLED=1 GH_DEBUG='' GH_HOST=github.com \
+    gh repo view "github.com/$repo" --json visibility --jq .visibility </dev/null 2>/dev/null) || return 1
+  [[ "$visibility" == PUBLIC ]]
+}
+
+has_public_github_remotes() {
+  local root=$1 top remotes remote fetch_urls push_urls url repo
+  local github_url='^(https://([^/@[:space:]]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/?$'
+  local -A checked=()
+
+  top=$(host_git -C "$root" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [[ "$top" == "$root" ]] || return 1
+  remotes=$(host_git -C "$root" remote 2>/dev/null) || return 1
+  [[ -n "$remotes" ]] || return 1
+
+  while IFS= read -r remote; do
+    fetch_urls=$(host_git -C "$root" remote get-url --all -- "$remote" 2>/dev/null) || return 1
+    push_urls=$(host_git -C "$root" remote get-url --push --all -- "$remote" 2>/dev/null) || return 1
+    while IFS= read -r url; do
+      [[ "$url" =~ $github_url ]] || return 1
+      repo=${BASH_REMATCH[3]%.git}
+      [[ "$repo" != */ && "$repo" != */. && "$repo" != */.. ]] || return 1
+      if [[ -z "${checked[$repo]:-}" ]]; then
+        github_repo_is_public "$repo" || return 1
+        checked[$repo]=1
+      fi
+    done <<<"$fetch_urls"$'\n'"$push_urls"
+  done <<<"$remotes"
+}
+
+is_git_storage() {
+  [[ -f "$1/HEAD" && -d "$1/objects" ]]
+}
+
+find_nested_git_metadata() (
+  local path=$1 entry
+  cd "$path" || exit 1
+  find . -path './.git' -prune -o \( -iname .git -o -iname objects \) -print0 |
+    while IFS= read -r -d '' entry; do
+      if [[ "${entry##*/}" == .[gG][iI][tT] ]] || is_git_storage "${entry%/*}"; then
+        printf '%q\n' "$entry"
+        # Drain the results so find retains its own exit status.
+        cat >/dev/null
+        exit 0
+      fi
+    done
+)
+
+check_project_scope() {
+  local path=$1 directory=$1 nested
+  if [[ "$path/" == */.[gG][iI][tT]/* ]]; then
+    warn "$path: this mount directly exposes Git metadata and may allow changes to it"
+  fi
+  if [[ -L "$path/.git" || (-e "$path/.git" && ! -d "$path/.git") ]]; then
+    warn "$path: this checkout includes a .git file or link that can reveal the location of Git metadata"
+  fi
+
+  while :; do
+    if is_git_storage "$directory"; then
+      warn "$path: the mount is within Git object storage and may expose or allow changes to Git history"
+      break
+    fi
+    if [[ -e "$directory/.git" || -L "$directory/.git" ]] && ! has_public_github_remotes "$directory"; then
+      if [[ "$directory" == "$path" ]]; then
+        warn "$path: full checkout of a repository that could not be verified as public on GitHub. Select a subdirectory with --project to narrow access"
+      else
+        warn "$path: subdirectory of $directory, which could not be verified as public on GitHub"
+      fi
+      break
+    fi
+    [[ "$directory" == / ]] && break
+    directory=${directory%/*}
+    directory=${directory:-/}
+  done
+
+  if ! nested=$(find_nested_git_metadata "$path" 2>/dev/null); then
+    warn "$path: the check for nested Git metadata could not finish"
+  elif [[ -n "$nested" ]]; then
+    warn "$path: mount includes nested Git metadata at $nested. Nested metadata may be writable"
+  fi
+}
+
+has_credential_pattern() {
+  local entry=$1
+  local token='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----|(^|[^[:alnum:]_])(gh[pousr]_[[:alnum:]]{36,}|github_pat_[[:alnum:]_]{30,}|(AKIA|ASIA)[A-Z0-9]{16}|sk-(proj-|svcacct-)?[[:alnum:]_-]{20,})([^[:alnum:]_-]|$)'
+  local assignment='(^|[[:space:]{,])["'"'"']?([[:alnum:]_.-]*[_.-])?((db[_.-]?)?password|passwd|passphrase|api[_.-]?key|access[_.-]?token|client[_.-]?secret|secret[_.-]?access[_.-]?key)["'"'"']?[[:space:]]*[:=][[:space:]]*(["'"'"'][[:alnum:]!@%^&*+=:_./-]{4,}["'"'"']|[[:alnum:]!@%^&*+=:_./-]{6,}([[:space:]]*(#.*)?$))'
+
+  # Read at most 256 KiB and discard matches. Credentials never reach the terminal.
+  head -c 262144 -- "$entry" 2>/dev/null |
+    LC_ALL=C grep -I -iE -e "$token" -e "$assignment" >/dev/null 2>&1
+}
+
+# Skip common fixture and dependency directories and Git internals.
 scan_project() {
-  local path=$1 destination=$2 entry rel base lower
+  local path=$1 destination=$2 entry rel base lower reason
   local found=0
   local home_real
   home_real=$(cd "$HOME" && pwd -P)
@@ -145,15 +263,15 @@ scan_project() {
     warn "$destination: mount exposes the host home directory ($home_real)"
   fi
 
-  case "$path" in
-  */.ssh | */.aws | */.config | */.kube | */.gnupg | */.docker)
-    warn "$destination: directly mounting a credential/configuration directory ($path)"
+  case "${path,,}/" in
+  */.ssh/* | */.aws/* | */.config/* | */.kube/* | */.gnupg/* | */.docker/* | */.azure/* | */.oci/*)
+    credential_matches+=("$path (mount path matches a common credential or configuration directory)")
     ;;
   esac
 
   while IFS= read -r -d '' entry; do
     rel=${entry#"$path"/}
-    lower=$(printf '%s' "$rel" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    lower=${rel,,}
     base=${lower##*/}
 
     case "/$lower/" in
@@ -162,63 +280,75 @@ scan_project() {
       ;;
     esac
     case "$base" in
-    *test* | *mock* | *fixture* | *sample* | *example* | *template* | *.dist | *.example)
+    *.fixture | *.sample | *.example | *.template | *.dist)
       continue
       ;;
     esac
 
-    case "$base" in
-    .env | .env.* | .npmrc | .pypirc | .netrc | credentials | credentials.json | service-account.json | id_rsa | id_ed25519 | *.pem | *.key | *.p12 | *.pfx | terraform.tfstate | terraform.tfstate.*)
-      warn "$destination: possible credential file: $rel"
-      found=$((found + 1))
+    reason=
+    case "$lower" in
+    .m2/settings*.xml | */.m2/settings*.xml | .config/gcloud | */.config/gcloud)
+      reason='path matches a common credential location'
       ;;
     esac
+    case "$base" in
+    .ssh | .aws | .kube | .gnupg | .docker | .azure | .oci)
+      reason='name matches a common credential directory'
+      ;;
+    .env | .env.* | .envrc | .npmrc | .pypirc | .netrc | _netrc | .git-credentials | .gitconfig | \
+      credentials | credentials.* | *credentials*.json | *service-account*.json | \
+      secret | secret.* | secrets | secrets.* | password | password.* | passwords | passwords.* | \
+      .htpasswd | kubeconfig | *.kubeconfig | id_rsa* | id_ed25519* | id_ecdsa* | \
+      *.pem | *.key | *.p12 | *.pfx | *.jks | *.keystore | *.kdbx | \
+      terraform.tfstate | terraform.tfstate.* | *.tfvars | *.tfvars.json)
+      reason='name matches a credential filename pattern'
+      ;;
+    *.cfg | *.conf | *.ini | *.json | *.yaml | *.yml | *.toml | *.xml | *.properties | *.tf | *.txt | \
+      *.sh | *.py | *.js | *.ts | *.java | *.go | *.rb | dockerfile | containerfile)
+      if [[ -z "$reason" && -f "$entry" && ! -L "$entry" ]] && has_credential_pattern "$entry"; then
+        reason='content matches a credential pattern'
+      fi
+      ;;
+    esac
+    if [[ -n "$reason" ]]; then
+      printf -v rel '%q' "$rel"
+      credential_matches+=("$destination/$rel ($reason)")
+      found=$((found + 1))
+    fi
     if ((found >= 8)); then
-      warn "$destination: additional matching files may exist (showing first 8)"
+      warn "$destination: credential review list is limited to the first eight matches"
       break
     fi
   done < <(
     find "$path" -maxdepth 5 \
-      \( -type d \( -name .git -o -name node_modules -o -name target -o -name .venv -o -name vendor -o -name dist -o -name build \) -prune \) -o \
-      \( -type f -print0 \) 2>/dev/null
+      \( -type d \( -iname .git -o -name node_modules -o -name target -o -name .venv -o -name vendor -o -name dist -o -name build \) -prune \) -o \
+      \( -type d \( -iname .ssh -o -iname .aws -o -iname .kube -o -iname .gnupg -o -iname .docker -o -iname .azure -o -iname .oci -o -ipath '*/.config/gcloud' \) -print0 -prune \) -o \
+      \( \( -type f -o -type l \) -print0 \) 2>/dev/null
   )
-
-  for entry in .ssh .aws .kube .gnupg .docker; do
-    if [[ -e "$path/$entry" || -L "$path/$entry" ]]; then
-      warn "$destination: sensitive directory or link at project root: $entry"
-    fi
-  done
 }
 
 confirm_warnings() {
-  local item answer
-  if ((${#warnings[@]} == 0)); then
-    echo 'Preflight: no common credential-file or mount warnings detected (not a security guarantee).' >&2
+  local answer terminal
+  if ((${#warnings[@]} > 0)); then
+    echo 'Mount notes' >&2
+    printf '  - %s\n' "${warnings[@]}" >&2
+  fi
+  if ((${#credential_matches[@]} == 0)); then
+    echo 'Credential scan: no possible matches in scanned files.' >&2
+  else
+    echo 'Paths to review for possible credentials' >&2
+    printf '  - %s\n' "${credential_matches[@]}" >&2
+  fi
+  if ((${#warnings[@]} == 0 && ${#credential_matches[@]} == 0)); then
     return
   fi
 
-  echo 'Preflight warnings:' >&2
-  for item in "${warnings[@]}"; do
-    printf '  - %s\n' "$item" >&2
-  done
-  echo 'These are heuristic checks; unrecognized secrets can still be exposed.' >&2
-
-  if [[ "$assume_yes" == true ]]; then
-    echo 'Continuing because --yes was provided.' >&2
-    return
+  if ! { exec {terminal}<>/dev/tty; } 2>/dev/null; then
+    fail 'An interactive terminal is required to approve these mounts.'
   fi
-  if [[ ! -r /dev/tty ]]; then
-    echo 'No interactive terminal for confirmation. Pass --yes to continue.' >&2
-    exit 1
-  fi
-  read -r -p 'Continue with these mounts? [y/N] ' answer </dev/tty || exit 1
-  case "$answer" in
-  y | Y | yes | YES) ;;
-  *)
-    echo 'Cancelled.' >&2
-    exit 1
-    ;;
-  esac
+  IFS= read -r -p 'Type confirm to grant access to these mounts: ' answer <&"$terminal" || exit 1
+  exec {terminal}>&-
+  [[ "$answer" == confirm ]] || fail 'Cancelled.'
 }
 
 mounts=()
@@ -232,7 +362,14 @@ for index in "${!projects[@]}"; do
     exit 1
   fi
 
-  path=$(cd "$original" && pwd -P)
+  [[ "$original" == /* ]] || original="$PWD/$original"
+  path=$(cd -P -- "$original" && printf '%s.' "$PWD")
+  path=${path%.}
+  [[ "$path" != / ]] || fail 'Select a project directory below the filesystem root.'
+  if [[ "$path" == *[[:cntrl:],\"]* ]]; then
+    fail 'Project paths cannot contain commas, double quotes or control characters.'
+  fi
+  check_project_scope "$path"
   for prior in "${resolved_projects[@]}"; do
     if [[ "$path" == "$prior" ]]; then
       echo "Duplicate project directory: $path" >&2
@@ -254,19 +391,19 @@ for index in "${!projects[@]}"; do
     primary_destination=$destination
   fi
 
-  mounts+=(--mount "type=bind,source=${path},destination=${destination},rw")
+  mounts+=(--mount "type=bind,source=${path},destination=${destination},rw,bind-nonrecursive")
 
   if [[ -d "$path/.git" && ! -L "$path/.git" ]]; then
     if [[ "$git_access" == ro ]]; then
-      mounts+=(--mount "type=bind,source=${path}/.git,destination=${destination}/.git,ro")
+      mounts+=(--mount "type=bind,source=${path}/.git,destination=${destination}/.git,ro,bind-nonrecursive")
+    else
+      warn "$destination: the mount grants write access to local Git history and configuration"
     fi
     echo "Project: $path -> $destination (source RW; Git metadata ${git_access^^})" >&2
   elif [[ -e "$path/.git" || -L "$path/.git" ]]; then
-    warn "$destination: .git is not a regular directory (possibly a Git worktree); Git metadata may be outside the mount"
-    echo "Project: $path -> $destination (source RW; Git metadata outside project mount may be inaccessible)" >&2
+    echo "Project: $path -> $destination (RW; .git file or link exposed)" >&2
   else
-    warn "$destination: no .git directory at project root; cannot apply Git access policy"
-    echo "Project: $path -> $destination (RW; no Git metadata detected)" >&2
+    echo "Project: $path -> $destination (RW; no Git metadata at mount root)" >&2
   fi
 
   scan_project "$path" "$destination"
@@ -308,6 +445,7 @@ exec podman run --rm -it \
   --pids-limit=512 \
   --memory="$memory_limit" \
   --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+  --http-proxy=false \
   --env HOME=/home/agent \
   --env GIT_OPTIONAL_LOCKS=0 \
   "${mounts[@]}" \

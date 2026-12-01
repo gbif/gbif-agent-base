@@ -13,13 +13,12 @@ See the [changelog](CHANGELOG.md) for launcher and image changes.
   +-------------------------------------------------------+
   | agent launcher                                        |
   |  - choose agent + image                               |
-  |  - validate Git roots + scan names for secret risks   |
+  |  - check repository visibility and credential names  |
   |  - pass selected project bind mounts                  |
   |                                                       |
   |  project A ---- RW ----> /workspace/project-a          |
-  |     .git/  -- RO/RW --> /workspace/project-a/.git      |
+  |     .git/ (read-only by default)                       |
   |  project B ---- RW ----> /workspace/project-b          |
-  |     .git/  -- RO/RW --> /workspace/project-b/.git      |
   |                                                       |
   |  Podman volume agent-home-claude ------------------+   |
   |  Podman volume agent-maven-cache ------------------+   |
@@ -38,9 +37,10 @@ See the [changelog](CHANGELOG.md) for launcher and image changes.
 
 ## Build and install
 
-Prerequisites: Podman (with an initialized and running Podman machine on macOS),
-[Bash](https://www.gnu.org/software/bash/), and optionally
-[Task](https://taskfile.dev/) for convenient image builds.
+The launcher requires Podman and [Bash](https://www.gnu.org/software/bash/) 4.4
+or newer. On macOS, start a Podman machine. The visibility check uses host
+Git and curl. An authenticated [GitHub CLI](https://cli.github.com/) provides
+a fallback. [Task](https://taskfile.dev/) provides optional image build commands.
 
 ```sh
 task build                # builds the shared foundation, base, and dev
@@ -140,7 +140,7 @@ larger than `base`.
 
 ## Usage
 
-From the root of a repository:
+From a repository root:
 
 ```sh
 agent claude
@@ -164,9 +164,9 @@ Reinstall the launcher with `bash ./install.sh` after updating it, then start a
 new container session; no image rebuild is needed for this change. Existing
 sessions keep their original permission settings.
 
-Read-only mounts still apply: use `agent codex --git rw` when you want staging,
-commits, and other Git metadata writes. `cat`, `ls`, and `git diff` work with
-the default read-only Git metadata mount.
+At a checkout root, `--git ro` is the default and allows the
+agent to read history and run commands such as `git diff`. Use `--git rw` to
+permit staging, commits, and other Git metadata writes.
 
 Every project is mounted at `/workspace/<project-directory-name>`; the first
 project is the container's working directory. With no `--project`, the launcher
@@ -221,28 +221,37 @@ some university VPNs may prevent private DNS or routes from working there.
 With no `--project` flags, the current directory is the primary project.
 `--` separates launcher flags from the agent's own flags.
 
-Before starting Podman, the launcher checks each selected project for likely
-credential filenames (`.env`, `.env.local`, `.npmrc`, `.netrc`, private keys,
-service account JSON, etc.), common hidden credential directories, and mounts
-that encompass the host home directory. It scans filenames only, at most five
-directory levels deep, and skips common test/fixture/example directories and
-generated dependencies. Up to eight matching files per project are reported.
-The warnings are consolidated into **one confirmation** (or accepted by
-`--yes`); nothing is blocked permanently. Treat this as a sanity check, not
-secret detection: arbitrary filenames, deeper directories and contents are not
-examined. The checks apply to **every** mounted project.
+Before starting Podman, the launcher checks whether every configured fetch
+and push remote points to a public `github.com` repository. It tries GitHub's
+anonymous HTTPS Git endpoint first and can fall back to the host GitHub CLI
+(`gh`). Private, internal, local-only, and other unverified checkouts get a
+mount note. For a full checkout, the launcher suggests a narrower mount.
 
-For every project, the launcher checks whether a regular `.git/` directory is
-present at its root. By default (`--git ro`), it is overmounted read-only.
-Use `--git rw` to allow writes to Git metadata for all mounted projects; this
-skips the nested read-only mount. The flag does not change source-file access,
-which remains read/write in both modes. Git write access does not bypass
-secret-file warnings or confirmation. Otherwise the
-launcher warns and asks for confirmation before continuing; use `--yes` for
-noninteractive execution (including bypassing secret warnings). This includes Git worktrees (`.git` file), which
-are not supported for Git metadata protection yet. Their Git metadata may
-reside outside the mounted directory, even with `--git rw`. Passing a subdirectory
-rather than the repo root triggers the same warning.
+```sh
+agent codex --project "$HOME/code/private-repo/service"
+```
+
+The launcher shows the resolved paths and warnings. A verified public checkout
+with read-only Git metadata and a clean preflight starts immediately. For
+warnings or possible credential matches, type `confirm` in the terminal.
+The legacy `--yes` flag cannot approve a warning. A subdirectory mount leaves
+the parent checkout and its `.git` outside the mount unless separately shared.
+Builds that depend on sibling directories may need additional project paths.
+
+Git objects, reflogs and local configuration can expose passwords or tokens,
+including those removed from the current checkout. The launcher warns when
+sharing writable root `.git`, a Git metadata file or link, direct object
+storage, or nested Git metadata. The `--git` mode applies to a regular root
+`.git` directory. Nested metadata can be writable through the project mount.
+
+The credential check looks for names such as `.env`, `.git-credentials`,
+`password.txt`, Maven settings, service-account JSON, keystores, and hidden
+credential directories. It also checks the first 256 KiB of common text
+configuration and source files for private-key headers, common token formats,
+and password or secret assignments. The launcher lists paths to review for
+possible credentials and explains why each path matched. The scan goes five
+levels deep, skips Git history and common fixture, example, and generated
+dependency directories, and reports up to eight matches per project.
 
 ## Lifetime, persistence and concurrent projects
 
@@ -266,25 +275,28 @@ rather than the repo root triggers the same warning.
 
 ## Security model and limitations
 
-- Project directories are writable; nested ordinary `.git/` directories are
-  read-only, as confirmed in a simple bind-mount test on macOS Podman.
+- Project directories are writable. At checkout roots, the launcher's read-only
+  `.git` mount protects against ordinary metadata writes.
 - No host `$HOME`, host SSH agent, browser profile or Podman/Docker socket is
   deliberately exposed; the agent has its own persistent configuration volume.
+- Automatic Podman proxy variable forwarding is disabled because proxy URLs can
+  contain credentials. Environments that require a proxy need container-side
+  proxy configuration.
 - Rootless Podman is the intended setup; dropped Linux capabilities, no-new-privileges,
   and resource limits are enabled. On macOS Podman operates inside a Linux VM.
 - **Network access is unrestricted**; agents can transmit any files visible
   through mounts, including `.env` files and secrets inside repositories.
-- Read-only `.git` mounts are a practical guard against ordinary Git metadata
-  writes, **not** a verified protection against all hostile filesystem tricks.
 - Mounted project paths can contain credentials, symlinks or nested repositories.
   Inspect them before granting access. Mounting multiple repositories increases
   how much data the agent can read or alter.
 - `HOME` is persistent, and each agent can inspect its own credentials and
-  history. Do not share these volumes with untrusted containers.
+  history, including data retained from earlier projects. A scoped project
+  mount limits local checkout access. An agent with repository credentials
+  in its home volume can still use those credentials over the network.
 - Login flows may require copying a browser URL or device code from the CLI.
 - The Node.js base and npm-installed agent CLIs use floating versions. Pin
   versions and establish a patch/update policy before team rollout.
-- Not yet covered: Git worktree metadata, automated network allowlists,
+- Not yet covered: automated network allowlists,
   project-secret exclusion, read-only container rootfs, SELinux labeling,
   Maven settings/credentials and automated Podman integration tests.
 
