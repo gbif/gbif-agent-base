@@ -160,9 +160,16 @@ enough RAM for the session and any other workloads running inside it.
 `--dangerously-bypass-approvals-and-sandbox`. Podman provides the isolation;
 Codex can run commands, including Maven builds, without individual approvals or
 an additional command sandbox. This also applies to `agent codex -- resume --last`.
+The base and dev images disable automatic app-server startup by default, so a
+normal launch in a fresh container uses Codex's embedded app server. Codex
+user and project settings can override the default.
 Reinstall the launcher with `bash ./install.sh` after updating it, then start a
 new container session; no image rebuild is needed for this change. Existing
 sessions keep their original permission settings.
+
+For Claude Code, use `agent claude -- --continue` to reopen the most recent
+session in the current project. Use `agent claude -- --resume` for the picker
+or `agent claude -- --resume SESSION_ID` to open a specific session.
 
 At a checkout root, `--git ro` is the default and allows the
 agent to read history and run commands such as `git diff`. Use `--git rw` to
@@ -185,6 +192,61 @@ Directory names must be distinct across projects. If two selected paths have
 identical final directory names, the launcher exits with an error rather than
 silently mounting one over the other. No project files are copied into the
 container; the bind mounts still write directly to their host directories.
+
+## Open a development service in your browser
+
+```sh
+agent codex --port 8080
+agent claude --port 7900:8080 --port 5173
+agent codex --port 8070 -- resume --last
+```
+
+In the first example, run the service on `0.0.0.0:8080` inside the container
+and open `http://127.0.0.1:8080` on your machine. In the second example,
+open `http://127.0.0.1:7900` for the same container port. The mapping is
+`HOST:CONTAINER`, uses TCP, and listens on host IPv4 loopback only. Repeat
+`--port` for each service. You can restart the service inside the same agent
+session and reuse the address. The host port is released when the container exits.
+
+Connections from the container to host services depend on the Podman network
+backend and, on macOS, the Podman VM. Services can be reachable through
+`host.containers.internal` or the host's network addresses. Enforce any
+container-to-host restrictions through the host or VM network policy.
+
+## Recover from a Codex workspace routing timeout
+
+If Codex exits with `account/read failed: workspace routing discovery timed out
+(code -32603)`, try starting it with an embedded app server:
+
+```sh
+agent codex -- --no-daemon
+agent codex -- --no-daemon resume --last
+```
+
+Codex uses `resume --last` to continue the most recent session, `resume SESSION_ID`
+to open a specific session, and `resume` to show the picker. Run
+`agent codex --help` for examples that combine launcher and Codex options.
+
+These commands use your existing sign-in, configuration, and sessions.
+The explicit flag is useful for older images or when a configuration
+override enables the daemon. Run `task build` to pick up the image default.
+See the [Codex CLI reference for `--no-daemon`](https://learn.chatgpt.com/docs/cli/reference)
+and the [upstream report for this error](https://github.com/openai/codex/issues/52928).
+
+If the timeout persists with `--no-daemon`, check the network and try a fresh
+home on the same image and project:
+
+```sh
+agent codex -- --version
+agent codex -- doctor --network-only --summary
+agent codex --fresh-home -- --no-daemon
+```
+
+Add the same `--image` and `--project` options you normally use. The temporary
+home starts without your saved sign-in or sessions and is removed on exit.
+Sign in there if you need to test a prompt. Your regular home is available on
+the next launch without `--fresh-home`. Project mounts and the shared Maven
+cache still apply. Older CLI images may lack `--no-daemon` or `doctor`.
 
 ## Maven cache and VPN connectivity
 

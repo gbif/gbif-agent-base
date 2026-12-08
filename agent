@@ -10,15 +10,63 @@ Options:
   --project DIR           Mount a project (repeatable); first is working directory
   --git ro|rw             Git metadata access at checkout roots (default: ro)
   --memory SIZE           Container memory limit, e.g. 3g or 10g (default: 6g)
+  --port PORT|HOST:CONTAINER
+                          Publish a TCP port on 127.0.0.1 (repeatable)
+  --fresh-home            Use a temporary agent home for this session
   --yes                   Accepted for compatibility; warnings require confirmation
   -h, --help              Show this help
 
 Without --project, the current directory is used. All projects are mounted
 under /workspace/NAME, using the project directory basename.
 The first project is the container working directory.
+Put launcher options first, then use -- to pass options to the agent.
 When preflight finds risks, type confirm to approve the listed mounts.
-The container is removed on exit; agent homes and Maven cache are retained.
+The container is removed on exit. Named agent homes and the Maven cache persist.
 HELP
+  case "${agent_name:-}" in
+  codex | '')
+    cat <<'HELP'
+
+Codex examples:
+  agent codex --port 8070 -- resume --last
+  agent codex -- resume SESSION_ID
+  agent codex -- resume
+  agent codex -- --help
+HELP
+    ;;
+  claude)
+    cat <<'HELP'
+
+Claude Code examples:
+  agent claude --port 8070 -- --continue
+  agent claude -- --resume SESSION_ID
+  agent claude -- --resume
+  agent claude -- --help
+HELP
+    ;;
+  gemini)
+    printf '\nFor %s CLI options, run: agent %s -- --help\n' "$agent_name" "$agent_name"
+    ;;
+  esac
+}
+
+check_codex_resume() {
+  # Look only at the top-level command after known standalone flags.
+  while [[ ${1:-} == --no-daemon || ${1:-} == --no-alt-screen ]]; do
+    shift
+  done
+  case "${1:-}" in
+  --resume | --resume=*)
+    echo "Codex uses the 'resume' command. Use 'resume --last' for the most recent session, 'resume SESSION_ID' for a specific session, or 'resume' for the picker." >&2
+    exit 2
+    ;;
+  resume)
+    if [[ ${2:-} == last ]]; then
+      # Codex also accepts session names, so keep a possible literal name.
+      echo "Codex will look for a session named 'last'. To continue the most recent session, use 'resume --last'." >&2
+    fi
+    ;;
+  esac
 }
 
 if (($# == 0)); then
@@ -44,6 +92,8 @@ esac
 flavor=dev
 git_access=ro
 memory_limit=6g
+fresh_home=false
+published_ports=()
 projects=()
 while (($# > 0)); do
   case "$1" in
@@ -75,6 +125,28 @@ while (($# > 0)); do
     fi
     shift 2
     ;;
+  --port)
+    if (($# < 2)) || [[ $2 == -* ]]; then
+      echo 'Missing --port value' >&2
+      exit 2
+    fi
+    if [[ ! $2 =~ ^([1-9][0-9]{0,4})(:([1-9][0-9]{0,4}))?$ ]]; then
+      echo "Invalid port mapping: $2 (expected PORT or HOST:CONTAINER, ports 1–65535)" >&2
+      exit 2
+    fi
+    host_port=${BASH_REMATCH[1]}
+    container_port=${BASH_REMATCH[3]:-$host_port}
+    if ((host_port > 65535 || container_port > 65535)); then
+      echo "Invalid port mapping: $2 (ports must be 1–65535)" >&2
+      exit 2
+    fi
+    published_ports+=(--publish "127.0.0.1:${host_port}:${container_port}/tcp")
+    shift 2
+    ;;
+  --fresh-home)
+    fresh_home=true
+    shift
+    ;;
   --project)
     (($# >= 2)) || {
       echo 'Missing --project directory' >&2
@@ -95,11 +167,45 @@ while (($# > 0)); do
     break
     ;;
   *)
-    # Remaining parameters belong to the selected agent.
+    # Keep implicit passthrough, but catch misplaced container options.
+    # --image and --yes can also belong to the agent. Bash forwards arbitrary commands.
+    if [[ "$agent_name" != bash ]]; then
+      for arg in "$@"; do
+        case "$arg" in
+        --) break ;;
+        --port | --port=* | --project | --project=* | --git | --git=* | \
+          --memory | --memory=* | --fresh-home)
+          printf 'Misplaced launcher option %s. Put launcher options before agent arguments.\n' "${arg%%=*}" >&2
+          printf 'Usage: agent %s [launcher options] -- [agent arguments]\n' "$agent_name" >&2
+          exit 2
+          ;;
+        esac
+      done
+    fi
     break
     ;;
   esac
 done
+
+case "$agent_name" in
+codex)
+  check_codex_resume "$@"
+  ;;
+claude)
+  case "${1:-}" in
+  --no-daemon | --no-daemon=*)
+    echo "Claude Code does not accept '--no-daemon'. Omit it and use '--continue' to resume the most recent session." >&2
+    exit 2
+    ;;
+  resume)
+    if [[ ${2:-} == --last ]]; then
+      echo "Claude Code uses '--continue' for the most recent session in this project. Use '--resume' to pick a session or '--resume SESSION_ID' to open one directly." >&2
+      exit 2
+    fi
+    ;;
+  esac
+  ;;
+esac
 
 case "$git_access" in
 ro | rw) ;;
@@ -415,8 +521,14 @@ image="localhost/agent-${flavor}:latest"
 volume="agent-home-${agent_name}"
 maven_volume=agent-maven-cache
 
-if ! podman volume exists "$volume"; then
-  podman volume create "$volume" >/dev/null
+if [[ "$fresh_home" == true ]]; then
+  # With --rm, Podman removes this anonymous volume when the container exits.
+  home_mount=(--volume /home/agent:U)
+else
+  if ! podman volume exists "$volume"; then
+    podman volume create "$volume" >/dev/null
+  fi
+  home_mount=(--mount "type=volume,source=${volume},destination=/home/agent,U=true")
 fi
 
 if [[ "$flavor" == dev ]] && ! podman volume exists "$maven_volume"; then
@@ -446,10 +558,11 @@ exec podman run --rm -it \
   --memory="$memory_limit" \
   --tmpfs /tmp:rw,nosuid,nodev,size=1g \
   --http-proxy=false \
+  "${published_ports[@]}" \
   --env HOME=/home/agent \
   --env GIT_OPTIONAL_LOCKS=0 \
   "${mounts[@]}" \
-  --mount "type=volume,source=${volume},destination=/home/agent,U=true" \
+  "${home_mount[@]}" \
   "${maven_mount[@]}" \
   --workdir "$primary_destination" \
   "$image" "$agent_name" "${agent_args[@]}" "$@"

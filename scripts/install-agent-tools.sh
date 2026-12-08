@@ -13,3 +13,10 @@ npm install --global --cache "$npm_cache" --no-audit --no-fund \
     @anthropic-ai/claude-code \
     @openai/codex \
     @google/gemini-cli
+
+# The home volume outlives the container and its app-server process.
+install -d -m 0755 /etc/codex
+cat > /etc/codex/config.toml <<'EOF'
+[features]
+daemon_auto_start = false
+EOF
